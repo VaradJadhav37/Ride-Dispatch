@@ -16,36 +16,28 @@ PowerShell terminal, create a pickup and check what each driver sees.
 $base = 'http://127.0.0.1:8001'
 Invoke-RestMethod -Method Post "$base/ride" -ContentType 'application/json' `
     -Body '{"pickup":"Campus library"}'
-curl.exe -s "$base/drivers/alex/offer"
-curl.exe -s "$base/drivers/bea/offer"
-curl.exe -s "$base/drivers/casey/offer"
+curl.exe -sS -w '\n' "$base/drivers/alex/offer"
+curl.exe -sS -w '\n' "$base/drivers/bea/offer"
+curl.exe -sS -w '\n' "$base/drivers/casey/offer"
 ```
 
 Alex and Bea have offers. Casey has none. If Alex declines, Casey gets the
 available slot.
 
 ```powershell
-curl.exe -s -X POST "$base/drivers/alex/decline"
-curl.exe -s "$base/drivers/casey/offer"
+curl.exe -sS -w '\n' -X POST "$base/drivers/alex/decline"
+curl.exe -sS -w '\n' "$base/drivers/casey/offer"
 ```
 
-Now send the two remaining accepts together. Run these from separate terminals
-or use the commands below in the same terminal.
+Send the two remaining accepts together with the Python demo script.
 
 ```powershell
-$jobs = 'bea', 'casey' | ForEach-Object {
-    Start-ThreadJob -ArgumentList $_ -ScriptBlock {
-        param($driver)
-        curl.exe -i -X POST "http://127.0.0.1:8001/drivers/$driver/accept"
-    }
-}
-Receive-Job -Job $jobs -Wait -AutoRemoveJob
-curl.exe -s "$base/ride"
+python race_accept.py
 ```
 
-One accept returns `200 OK`. The other returns `409 Conflict`. The rider sees
-one assigned driver. Which driver wins depends on which thread gets the mutex
-first.
+The script uses a barrier to release both client threads together. One accept
+returns `200 OK` and the other returns `409 Conflict`. The script prints the
+assigned driver. To repeat the demo, restart the server and create a fresh ride.
 
 ## What the concurrency tools do
 
