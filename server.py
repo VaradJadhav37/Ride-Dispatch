@@ -1,196 +1,118 @@
-"""Serve files over TCP with a fixed pool of workers."""
-
-import argparse
 import json
-import math
-import os
-import queue
-import socket
+import re
 import threading
-from contextlib import suppress
-from pathlib import Path
-
-from protocol import CHUNK_SIZE, ProtocolError, read_line, valid_filename
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-class Statistics:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.counters = dict(active_transfers=0, completed_requests=0, bytes_transferred=0)
-
-    def update(self, *, active=0, completed=0, sent=0):
-        with self.lock:
-            self.counters["active_transfers"] += active
-            self.counters["completed_requests"] += completed
-            self.counters["bytes_transferred"] += sent
-
-    def snapshot(self):
-        with self.lock:
-            return self.counters.copy()
+DRIVERS = ("alex", "bea", "casey")
+dispatch_mutex = threading.Lock()
+ride = None
 
 
-class FileServer:
-    def __init__(self, host, port, shared_folder, worker_count=4,
-                 queue_capacity=16, socket_timeout=10.0):
-        self.folder = shared_folder.resolve(strict=True)
-        if not self.folder.is_dir():
-            raise ValueError("shared folder must be a directory")
-        if worker_count < 1 or queue_capacity < 1:
-            raise ValueError("workers and queue capacity must be positive")
-        if not math.isfinite(socket_timeout) or socket_timeout <= 0:
-            raise ValueError("timeout must be positive and finite")
-        self.host, self.port = host, port
-        self.bound_port = port
-        self.worker_count = worker_count
-        self.timeout = socket_timeout
-        self.connections = queue.Queue(maxsize=queue_capacity)
-        self.statistics = Statistics()
-        self.ready = threading.Event()
-        self.stopping = threading.Event()
+class Ride:
+    def __init__(self, pickup):
+        self.pickup = pickup
+        self.driver = None
+        self.offered = set()
+        self.declined = set()
+        self.offer_slots = threading.BoundedSemaphore(2)
+        self.offer_next_drivers()
 
-    def serve_forever(self):
-        workers = []
-        try:
-            with socket.socket() as listener:
-                listener.bind((self.host, self.port))
-                listener.listen()
-                listener.settimeout(0.25)
-                self.bound_port = listener.getsockname()[1]
-                for number in range(self.worker_count):
-                    worker = threading.Thread(
-                        target=self.work, name=f"worker-{number + 1}", daemon=True
-                    )
-                    worker.start()
-                    workers.append(worker)
-                print(f"Serving {self.folder} on {self.host}:{self.bound_port}")
-                self.ready.set()
-                while not self.stopping.is_set():
-                    try:
-                        connection, _ = listener.accept()
-                    except socket.timeout:
-                        continue
-                    try:
-                        self.connections.put_nowait(connection)
-                    except queue.Full:
-                        with connection, suppress(OSError):
-                            connection.settimeout(0.1)
-                            connection.sendall(b"BUSY\n")
-        finally:
-            self.shutdown()
-            # Drop waiting connections when stopping. Workers own active sockets.
-            with suppress(queue.Empty):
-                while True:
-                    self.connections.get_nowait().close()
-                    self.connections.task_done()
-            for worker in workers:
-                worker.join(timeout=self.timeout)
-
-    def shutdown(self):
-        self.stopping.set()
-
-    def work(self):
-        while not self.stopping.is_set():
-            try:
-                connection = self.connections.get(timeout=0.25)
-            except queue.Empty:
+    def offer_next_drivers(self):
+        for driver in DRIVERS:
+            if driver in self.offered or driver in self.declined:
                 continue
-            try:
-                with connection:
-                    connection.settimeout(self.timeout)
-                    try:
-                        self.handle(connection)
-                    except ProtocolError as error:
-                        # These errors occur before a success header is sent.
-                        connection.sendall(f"ERROR {error}\n".encode())
-            except OSError as error:
-                print(f"{threading.current_thread().name}: {error}")
-            finally:
-                self.connections.task_done()
+            if not self.offer_slots.acquire(blocking=False):
+                break
+            self.offered.add(driver)
 
-    def shared_file(self, name):
-        if not valid_filename(name):
-            return None
-        try:
-            path = (self.folder / name).resolve(strict=True)
-            if path.is_relative_to(self.folder) and path.is_file():
-                return path
-        except (OSError, RuntimeError, ValueError):
-            pass
-        return None
-
-    def handle(self, connection):
-        try:
-            command = read_line(connection)
-        except socket.timeout as error:
-            raise ProtocolError("request timed out") from error
-
-        if command.startswith("GET "):
-            self.send_file(connection, command[4:])
-        elif command == "LIST":
-            try:
-                names = sorted(entry.name for entry in self.folder.iterdir()
-                               if self.shared_file(entry.name) is not None)
-            except OSError as error:
-                raise ProtocolError("could not list shared folder") from error
-            self.reply(connection, "".join(name + "\n" for name in names))
-        elif command == "STATS":
-            self.reply(connection, json.dumps(self.statistics.snapshot()) + "\n")
+    def view(self):
+        if self.driver:
+            status = "MATCHED"
         else:
-            raise ProtocolError("expected LIST, GET filename, or STATS")
-        self.statistics.update(completed=1)
+            status = "LOOKING" if self.offered else "NO_DRIVERS"
+        return {"pickup": self.pickup, "status": status, "driver": self.driver}
 
-    @staticmethod
-    def reply(connection, text):
-        payload = text.encode()
-        connection.sendall(f"OK {len(payload)}\n".encode() + payload)
+    def respond(self, driver, action):
+        if self.driver:
+            return 409, {"error": "ride already matched", **self.view()}
+        if driver not in self.offered:
+            return 409, {"error": "driver has no active offer"}
 
-    def send_file(self, connection, name):
-        path = self.shared_file(name)
-        if path is None:
-            raise ProtocolError("invalid or unavailable filename")
+        if action == "accept":
+            self.driver = driver
+            while self.offered:
+                self.offered.pop()
+                self.offer_slots.release()
+        else:
+            self.offered.remove(driver)
+            self.declined.add(driver)
+            self.offer_slots.release()
+            self.offer_next_drivers()
+        return 200, self.view()
+
+
+class DispatchHandler(BaseHTTPRequestHandler):
+    def reply(self, code, body):
+        payload = json.dumps(body).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self):
+        offer = re.fullmatch(r"/drivers/([a-z]+)/offer", self.path)
+        with dispatch_mutex:
+            if self.path == "/ride" and ride is not None:
+                code, body = 200, ride.view()
+            elif offer and offer[1] in DRIVERS:
+                active_offer = ride.view() if ride and offer[1] in ride.offered else None
+                code, body = 200, {"offer": active_offer}
+            else:
+                code, body = 404, {"error": "ride or endpoint not found"}
+        self.reply(code, body)
+
+    def do_POST(self):
+        if self.path == "/ride":
+            self.create_ride()
+            return
+
+        action = re.fullmatch(r"/drivers/([a-z]+)/(accept|decline)", self.path)
+        with dispatch_mutex:
+            if not action or action[1] not in DRIVERS or ride is None:
+                code, body = 404, {"error": "ride or endpoint not found"}
+            else:
+                code, body = ride.respond(action[1], action[2])
+        self.reply(code, body)
+
+    def create_ride(self):
+        global ride
         try:
-            source = path.open("rb")
-        except OSError as error:
-            raise ProtocolError("file could not be opened") from error
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 1024:
+                raise ValueError
+            data = json.loads(self.rfile.read(length))
+            pickup = data.get("pickup") if isinstance(data, dict) else None
+            if not isinstance(pickup, str) or not pickup.strip():
+                raise ValueError
+        except ValueError:
+            self.reply(400, {"error": "send a JSON body with a nonempty pickup"})
+            return
 
-        with source:
-            remaining = os.fstat(source.fileno()).st_size
-            connection.sendall(f"OK {remaining}\n".encode())
-            if remaining == 0:
-                return
-            self.statistics.update(active=1)
-            try:
-                while remaining and not self.stopping.is_set():
-                    chunk = source.read(min(CHUNK_SIZE, remaining))
-                    if not chunk:
-                        raise OSError("file ended during transfer")
-                    connection.sendall(chunk)
-                    self.statistics.update(sent=len(chunk))
-                    remaining -= len(chunk)
-            finally:
-                self.statistics.update(active=-1)
-        if remaining:
-            raise OSError("transfer stopped during shutdown")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("shared_folder", type=Path)
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=9000)
-    parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--queue-capacity", type=int, default=16)
-    parser.add_argument("--timeout", type=float, default=10.0)
-    args = parser.parse_args()
-    try:
-        server = FileServer(args.host, args.port, args.shared_folder,
-                            args.workers, args.queue_capacity, args.timeout)
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nShutting down.")
-    except (OSError, ValueError) as error:
-        parser.exit(1, f"Server: {error}\n")
+        with dispatch_mutex:
+            if ride is None:
+                ride = Ride(pickup.strip())
+                code, body = 201, ride.view()
+            else:
+                code, body = 409, {"error": "the demo already has a ride"}
+        self.reply(code, body)
 
 
 if __name__ == "__main__":
-    main()
+    with ThreadingHTTPServer(("127.0.0.1", 8001), DispatchHandler) as server:
+        print("Ride dispatch running at http://127.0.0.1:8001")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nRide dispatch closed.")
